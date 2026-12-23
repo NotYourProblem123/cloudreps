@@ -1,0 +1,95 @@
+name: CloudReps Android Build
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'cloudreps-source.zip'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      SF18_TAG: sf_18
+      SF18_ARM64_SHA: cc3b3b74466b6d85cdc0f8cfdad4111c6a44bd0698f4eab96fea7b359a54d3d4
+      SF18_ARMV7_SHA: 672fbd7533d15fc70dae82df52c1185236975d059a585aa65eda960f1a3266ea
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract uploaded CloudReps ZIP
+        run: |
+          test -f cloudreps-source.zip
+          mkdir -p source
+          unzip -q cloudreps-source.zip -d source
+          test -f source/settings.gradle
+          test -f source/app/build.gradle
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v3
+
+      - name: Generate Gradle wrapper
+        working-directory: source
+        run: |
+          gradle wrapper --gradle-version 8.7 --distribution-type bin
+          chmod +x gradlew
+
+      - name: Cache Stockfish 18
+        id: sf-cache
+        uses: actions/cache@v4
+        with:
+          path: sf-cache
+          key: stockfish-${{ env.SF18_TAG }}-v3
+
+      - name: Download Stockfish 18 binaries
+        if: steps.sf-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p sf-cache sf-extract
+          curl -fL -o sf-cache/arm64.tar "https://github.com/official-stockfish/Stockfish/releases/download/${SF18_TAG}/stockfish-android-armv8.tar"
+          curl -fL -o sf-cache/armv7.tar "https://github.com/official-stockfish/Stockfish/releases/download/${SF18_TAG}/stockfish-android-armv7-neon.tar"
+          tar -xf sf-cache/arm64.tar -C sf-extract
+          tar -xf sf-cache/armv7.tar -C sf-extract
+          find sf-extract -type f -name 'stockfish-android-armv8' -exec cp {} sf-cache/libstockfish-arm64.so \;
+          find sf-extract -type f -name 'stockfish-android-armv7-neon' -exec cp {} sf-cache/libstockfish-armv7.so \;
+          test -s sf-cache/libstockfish-arm64.so
+          test -s sf-cache/libstockfish-armv7.so
+
+      - name: Verify Stockfish checksums
+        run: |
+          set -euo pipefail
+          cd sf-cache
+          echo "${SF18_ARM64_SHA}  libstockfish-arm64.so" | sha256sum -c -
+          echo "${SF18_ARMV7_SHA}  libstockfish-armv7.so" | sha256sum -c -
+
+      - name: Install Stockfish libraries
+        run: |
+          mkdir -p source/app/src/main/jniLibs/arm64-v8a source/app/src/main/jniLibs/armeabi-v7a
+          cp sf-cache/libstockfish-arm64.so source/app/src/main/jniLibs/arm64-v8a/libstockfish.so
+          cp sf-cache/libstockfish-armv7.so source/app/src/main/jniLibs/armeabi-v7a/libstockfish.so
+
+      - name: Build APKs
+        working-directory: source
+        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloudreps-debug-apks
+          path: source/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
